@@ -393,7 +393,7 @@ async fn relay_udp_direct(
     mut inbound: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::UnboundedSender<UdpReply>,
 ) {
-    let Ok(addr) = dial::resolve(&host, port).await else {
+    let Ok(addr) = dial::resolve_ipv4(&host, port).await else {
         return;
     };
     let Ok(socket) = dial::bind_udp(&engine.protect()).await else {

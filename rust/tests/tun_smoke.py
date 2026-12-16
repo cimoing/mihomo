@@ -50,6 +50,16 @@ class H(BaseHTTPRequestHandler):
 HTTPServer(('127.0.0.1', 18081), H).serve_forever()
 """]
     )
+    echo = subprocess.Popen(
+        [sys.executable, "-c", """
+import socket
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(('127.0.0.1', 18082))
+while True:
+    data, addr = sock.recvfrom(2048)
+    sock.sendto(data, addr)
+"""]
+    )
     subprocess.call(["ip", "link", "del", IFACE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     run(["ip", "tuntap", "add", "dev", IFACE, "mode", "tun"])
     run(["ip", "addr", "add", "10.8.0.2/24", "dev", IFACE])
@@ -106,12 +116,21 @@ rules:
         conn.close()
         if b"pong" not in data:
             raise SystemExit(f"tun tcp failed: {data!r}")
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.settimeout(3)
+        udp.bind(("10.8.0.2", 0))
+        udp.sendto(b"ping-udp", (fake, 18082))
+        echoed, _ = udp.recvfrom(2048)
+        udp.close()
+        if echoed != b"ping-udp":
+            raise SystemExit(f"tun udp failed: {echoed!r}")
         print(f"tun smoke ok, fake-ip={fake}")
     finally:
         lib.mihomo_stop_tun()
         lib.mihomo_stop()
         os.close(tun)
         httpd.terminate()
+        echo.terminate()
         subprocess.call(["ip", "link", "del", IFACE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

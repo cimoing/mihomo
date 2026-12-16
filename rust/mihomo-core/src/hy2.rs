@@ -1,11 +1,15 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use blake2::digest::{Update, VariableOutput};
 use blake2::Blake2bVar;
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Connection, Endpoint, IdleTimeout, TransportConfig};
+use quinn::{
+    AsyncUdpSocket, ClientConfig, Connection, Endpoint, IdleTimeout, TransportConfig, UdpPoller,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
@@ -201,47 +205,46 @@ impl Hy2Udp {
 }
 
 async fn connect_session(cfg: &Hy2Config, protect: &Option<ProtectFn>) -> Result<Session, String> {
-    let port = pick_port(cfg);
-    let addr = dial::resolve(&cfg.server, port)
+    let canonical_port = if cfg.ports.len() > 1 {
+        cfg.ports[0]
+    } else {
+        cfg.port
+    };
+    let addr = dial::resolve(&cfg.server, canonical_port)
         .await
         .map_err(|e| e.to_string())?;
     let socket = dial::bind_udp(protect).await.map_err(|e| e.to_string())?;
     let std_socket = socket.into_std().map_err(|e| e.to_string())?;
     let runtime = quinn::default_runtime().ok_or_else(|| "no quinn runtime".to_string())?;
-    let mut endpoint = if cfg.obfs == "salamander" {
+    let mut udp_socket: Arc<dyn AsyncUdpSocket> = if cfg.obfs == "salamander" {
         if cfg.obfs_password.is_empty() {
             return Err("salamander requires obfs-password".into());
         }
-        let wrapped = SalamanderSocket::new(std_socket, cfg.obfs_password.as_bytes(), addr)?;
-        Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            None,
-            Arc::new(wrapped),
-            runtime,
-        )
-        .map_err(|e| e.to_string())?
-    } else {
-        let mut endpoint = Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
+        Arc::new(SalamanderSocket::new(
             std_socket,
-            runtime,
-        )
-        .map_err(|e| e.to_string())?;
-        endpoint.set_default_client_config(client_config(cfg)?);
-        let conn = endpoint
-            .connect(addr, &cfg.sni)
+            cfg.obfs_password.as_bytes(),
+            addr,
+        )?)
+    } else {
+        runtime
+            .wrap_udp_socket(std_socket)
             .map_err(|e| e.to_string())?
-            .await
-            .map_err(|e| e.to_string())?;
-        let (udp, h3) = authenticate(&conn, cfg).await?;
-        return Ok(Session {
-            _endpoint: endpoint,
-            conn,
-            udp,
-            _h3: Mutex::new(h3),
-        });
     };
+    if cfg.ports.len() > 1 {
+        udp_socket = Arc::new(HopSocket::new(
+            udp_socket,
+            addr.ip(),
+            cfg.ports.clone(),
+            cfg.hop_interval_secs,
+        ));
+    }
+    let mut endpoint = Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        udp_socket,
+        runtime,
+    )
+    .map_err(|e| e.to_string())?;
     endpoint.set_default_client_config(client_config(cfg)?);
     let conn = endpoint
         .connect(addr, &cfg.sni)
@@ -309,16 +312,90 @@ async fn authenticate(
     Ok((udp, send_request))
 }
 
-fn pick_port(cfg: &Hy2Config) -> u16 {
-    if cfg.ports.len() <= 1 {
-        return cfg.port;
+fn hop_port(ports: &[u16], interval_secs: u64, elapsed_secs: u64) -> u16 {
+    let slot = (elapsed_secs / interval_secs.max(1)) as usize;
+    ports[slot % ports.len()]
+}
+
+struct HopSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    peer_ip: IpAddr,
+    ports: Vec<u16>,
+    interval_secs: u64,
+    started: Instant,
+}
+
+impl HopSocket {
+    fn new(
+        inner: Arc<dyn AsyncUdpSocket>,
+        peer_ip: IpAddr,
+        ports: Vec<u16>,
+        interval_secs: u64,
+    ) -> Self {
+        Self {
+            inner,
+            peer_ip,
+            ports,
+            interval_secs,
+            started: Instant::now(),
+        }
     }
-    let slot = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        / cfg.hop_interval_secs.max(1)) as usize;
-    cfg.ports[slot % cfg.ports.len()]
+
+    fn current_port(&self) -> u16 {
+        hop_port(
+            &self.ports,
+            self.interval_secs,
+            self.started.elapsed().as_secs(),
+        )
+    }
+
+    fn rewrite_peer(&self, mut addr: SocketAddr) -> SocketAddr {
+        if addr.ip() == self.peer_ip && self.ports.contains(&addr.port()) {
+            addr.set_port(self.ports[0]);
+        }
+        addr
+    }
+}
+
+impl std::fmt::Debug for HopSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HopSocket").finish()
+    }
+}
+
+impl AsyncUdpSocket for HopSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        let mut hopped = transmit.clone();
+        if hopped.destination.ip() == self.peer_ip {
+            hopped.destination.set_port(self.current_port());
+        }
+        self.inner.try_send(&hopped)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.inner.poll_recv(cx, bufs, meta) {
+            Poll::Ready(Ok(count)) => {
+                for item in meta.iter_mut().take(count) {
+                    item.addr = self.rewrite_peer(item.addr);
+                }
+                Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
 }
 
 fn format_addr(host: &str, port: u16) -> String {
@@ -596,6 +673,16 @@ mod tests {
         let salt = [1, 2, 3, 4, 5, 6, 7, 8];
         let sealed = salamander_seal(b"secret", b"quic-packet", &salt);
         assert_eq!(salamander_open(b"secret", &sealed).unwrap(), b"quic-packet");
+    }
+
+    #[test]
+    fn hop_port_advances_by_interval() {
+        let ports = [18450, 18451, 18452];
+        assert_eq!(hop_port(&ports, 5, 0), 18450);
+        assert_eq!(hop_port(&ports, 5, 4), 18450);
+        assert_eq!(hop_port(&ports, 5, 5), 18451);
+        assert_eq!(hop_port(&ports, 5, 10), 18452);
+        assert_eq!(hop_port(&ports, 5, 15), 18450);
     }
 
     #[test]

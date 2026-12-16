@@ -46,6 +46,16 @@ pub async fn resolve(host: &str, port: u16) -> std::io::Result<SocketAddr> {
     })
 }
 
+pub async fn resolve_ipv4(host: &str, port: u16) -> std::io::Result<SocketAddr> {
+    let addrs = resolve_all(host, port).await?;
+    addrs.into_iter().find(SocketAddr::is_ipv4).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no ipv4 address for {host}"),
+        )
+    })
+}
+
 pub async fn resolve_all(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
