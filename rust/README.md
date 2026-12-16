@@ -7,7 +7,7 @@
 - `mihomo-core`：配置子集、规则、direct / VMess / Hysteria2 出站、mixed 入站、TUN 与 fake-ip DNS
 - `mihomo-ffi`：生成 `libmihomo_harmony.so`，C ABI 见 `include/mihomo_harmony.h`
 
-当前阶段先在 Linux 上验证 `cdylib`。HarmonyOS 交叉编译目标是 `aarch64-unknown-linux-ohos`，需要 OHOS NDK，这台机器上还没有。
+Linux 宿主可以加载 `cdylib`。HarmonyOS 产物是 `aarch64-unknown-linux-ohos` 的 `libmihomo_harmony.so`，用 OpenHarmony native SDK 交叉编译。真机 VPN 联调还需要 HarmonyOS 设备和工程。
 
 ## 构建
 
@@ -24,7 +24,18 @@ cc -I ../include tests/abi_smoke.c -L target/debug -lmihomo_harmony -Wl,-rpath,$
 Linux 上还可以跑两类联调：
 
 - `python3 tests/interop.py`：用本仓库编译出的 Go 内核做 VMess / Hysteria2 服务端，Rust 客户端经 mixed 端口访问本地 HTTP。
-- `sudo python3 tests/tun_smoke.py`：创建 TUN，验证 fake-ip DNS 和 TCP 转发。
+- `python3 tests/hop_smoke.py`：Hysteria2 在同一条会话里按 `hop-interval` 切换目的端口。
+- `sudo python3 tests/tun_smoke.py`：创建 TUN，验证 fake-ip DNS、TCP 转发和 UDP 转发。
+
+交叉编译：
+
+```bash
+cargo install --locked cargo-ohos
+cargo ohos init sdk --version=7.0 --components native
+./scripts/build-ohos.sh
+```
+
+产物是 `rust/target/aarch64-unknown-linux-ohos/release/libmihomo_harmony.so`。也可以把 `OHOS_SDK_NATIVE` 指到已有的 OpenHarmony `native` 目录。
 
 ## C ABI
 
@@ -46,4 +57,4 @@ Linux 上还可以跑两类联调：
 - 入站：本机 mixed（SOCKS5 CONNECT 与 HTTP CONNECT）
 - TUN：IPv4 TCP 透明转发、UDP 转发、fake-ip DNS
 
-VMess 的 UDP 暂不转发。Hysteria2 端口跳跃目前按时间片选择端口，会话中途不切换。
+VMess 的 UDP 暂不转发。Hysteria2 在会话中按 `hop-interval` 切换目的端口。TUN 当前转发 IPv4。
