@@ -29,9 +29,9 @@ export OHOS_ARCH=arm64   # 或 amd64
 - `library/dist/arm64-v8a/libmihomo.so`
 - `library/dist/arm64-v8a/libflclash.so`（同一文件，给 ClashBox 的 `proxy_core/libs/arm64-v8a` 使用）
 
-脚本会把 gVisor 的 `isSocketFD` 改成直接返回 false。HarmonyOS 的 VPN fd 拒绝 `Fstat`，不改的话 gVisor 栈打不开 TUN。
+脚本会把 gVisor 的 `IsSocketFD` 改成直接返回 false。HarmonyOS 的 VPN fd 拒绝 `Fstat`，不改的话 gVisor 栈打不开 TUN。
 
-CGO 使用 `-ftls-model=global-dynamic`。如果用的是 ClashBox 那套 go-ohos，它的 `-tlsmodegd` 做的是同一件事。官方 Go 配 OHOS clang、`GOOS=linux`、`GOARCH=arm64` 即可，不要打开 `tun.enable` 让内核自己创建网卡。
+需要把支持 `GOOS=openharmony` 的 Go 放在 `PATH` 上，例如 [go1.27.5-ohos](https://github.com/sysit/ohos-go/releases)。它负责把 Go 运行时的 TLS 编成鸿蒙 musl 能加载的通用动态模型；cgo 再加 `-ftls-model=global-dynamic`。不要打开 `tun.enable` 让内核自己创建网卡。
 
 ## VPN 调用顺序
 

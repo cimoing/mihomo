@@ -1,7 +1,7 @@
 #!/bin/bash
 # 交叉编译 HarmonyOS VPN 可用的 libflclash.so / libmihomo.so。
-# 需要 OpenHarmony NDK，以及能把 c-shared 链到 OHOS musl 的 Go。
-# ClashBox 使用自带 -tlsmodegd 的 go-ohos；这里用 -ftls-model=global-dynamic 达到同样效果。
+# 需要 OpenHarmony native SDK，以及支持 GOOS=openharmony 的 Go（例如 go1.27.5-ohos）。
+# 该 Go 把运行时 TLS 编成 musl 能 dlopen 的通用动态模型；cgo 再加 -ftls-model=global-dynamic。
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")" && pwd)"
@@ -32,16 +32,25 @@ if [[ ! -x "$toolchain/bin/clang" ]]; then
   exit 1
 fi
 
-export CC="$toolchain/bin/clang"
-export CXX="$toolchain/bin/clang++"
 export AR="${AR:-$toolchain/bin/llvm-ar}"
 export CGO_AR="$AR"
-export GOOS=linux
 export GOARCH="$arch"
 export CGO_ENABLED=1
-base_flags="-Wno-error --sysroot=$sysroot -ftls-model=global-dynamic"
-export CGO_CFLAGS="-Wno-error --target=${target}-linux-ohos $base_flags"
-export CGO_LDFLAGS="--sysroot=$sysroot --target=${target}-linux-ohos -ftls-model=global-dynamic"
+export GOTOOLCHAIN="${GOTOOLCHAIN:-local}"
+# 外部链接器按 CC 原样调用。目标三元组和 sysroot 必须写在 CC 里，
+# 否则 Go 运行时会按宿主 linux/glibc 去链，产物无法被鸿蒙 musl dlopen。
+target_flags="--target=${target}-linux-ohos --sysroot=${sysroot} -D__MUSL__"
+export CC="$toolchain/bin/clang $target_flags"
+export CXX="$toolchain/bin/clang++ $target_flags"
+export CGO_CFLAGS="-Wno-error -ftls-model=global-dynamic $target_flags"
+export CGO_LDFLAGS="-ftls-model=global-dynamic $target_flags"
+if go tool dist list | grep -q '^openharmony/'; then
+  export GOOS=openharmony
+else
+  echo "current go has no GOOS=openharmony; TLS model will not match HarmonyOS musl" >&2
+  echo "use a toolchain such as go1.27.5-ohos and put its bin on PATH" >&2
+  export GOOS=linux
+fi
 
 patch_gvisor() {
   local module="github.com/metacubex/gvisor"
@@ -67,22 +76,32 @@ from pathlib import Path
 import sys
 path = Path(sys.argv[1])
 text = path.read_text()
-needle = "func isSocketFD(fd int) (bool, error) {"
-start = text.find(needle)
+needles = (
+    "func IsSocketFD(fd int) (bool, error) {",
+    "func isSocketFD(fd int) (bool, error) {",
+)
+start = -1
+needle = ""
+for item in needles:
+    start = text.find(item)
+    if start >= 0:
+        needle = item
+        break
 if start < 0:
-    print("isSocketFD not found, skip", file=sys.stderr)
+    print("IsSocketFD not found, skip", file=sys.stderr)
     sys.exit(0)
 end = text.find("\n}\n", start)
 if end < 0:
-    print("isSocketFD block not found, skip", file=sys.stderr)
+    print("IsSocketFD block not found, skip", file=sys.stderr)
     sys.exit(0)
-replacement = """func isSocketFD(fd int) (bool, error) {
+name = needle.split("(")[0].removeprefix("func ").strip()
+replacement = f"""func {name}(fd int) (bool, error) {{
 	// HarmonyOS VPN fd rejects Fstat. readv/writev still work, so skip the socket fast path.
 	return false, nil
-}
+}}
 """
 path.write_text(text[:start] + replacement + text[end+3:])
-print("patched gvisor isSocketFD")
+print(f"patched gvisor {name}")
 PY
   go mod edit -replace="${module}=${patched}"
 }
