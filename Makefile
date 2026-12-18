@@ -201,6 +201,12 @@ lint:
 clean:
 	rm $(BINDIR)/*
 
+lib-linux:
+	./library/build-linux.sh
+
+lib-ohos:
+	./library/build-ohos.sh
+
 CLANG ?= clang-14
 CFLAGS := -O2 -g -Wall -Werror $(CFLAGS)
 
