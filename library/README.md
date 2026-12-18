@@ -16,7 +16,16 @@ cc -I include library/tests/smoke.c -L library/dist -lmihomo -Wl,-rpath,"$PWD/li
 
 ## HarmonyOS
 
-需要 OpenHarmony native SDK。手机用 `arm64`，模拟器用 `amd64`。
+手机用 `arm64`，模拟器用 `amd64`。本机装了 DevEco Studio 时，脚本会从安装目录里找 `sdk/default/openharmony/native`。Windows 默认目录是 `D:\App\DevEco Studio`，也可以用 `DEVECO_STUDIO_HOME` 改掉。
+
+Windows 上的官方 Go 没有 `GOOS=openharmony`，所以 `build-ohos.ps1` 转到 WSL 编译。WSL 的 `PATH` 里需要 [go1.27.5-ohos](https://github.com/sysit/ohos-go/releases) 的 Linux 包。
+
+```powershell
+# 在仓库根目录
+.\library\build-ohos.ps1
+```
+
+Linux 或 WSL 里也可以直接指定 SDK：
 
 ```bash
 export OHOS_NATIVE_HOME=/path/to/openharmony/native

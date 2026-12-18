@@ -7,7 +7,48 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
 cd "$root"
 
-: "${OHOS_NATIVE_HOME:?set OHOS_NATIVE_HOME to the OpenHarmony native SDK}"
+find_native_home() {
+  if [[ -n "${OHOS_NATIVE_HOME:-}" && -d "$OHOS_NATIVE_HOME/llvm" ]]; then
+    printf '%s\n' "$OHOS_NATIVE_HOME"
+    return 0
+  fi
+  local roots=()
+  [[ -n "${DEVECO_STUDIO_HOME:-}" ]] && roots+=("$DEVECO_STUDIO_HOME")
+  [[ -n "${DEVECO_SDK_HOME:-}" ]] && roots+=("$DEVECO_SDK_HOME")
+  roots+=(
+    "/mnt/d/App/DevEco Studio"
+    "/mnt/d/App/DevEco Studio/sdk"
+    "D:/App/DevEco Studio"
+    "D:/App/DevEco Studio/sdk"
+  )
+  local root candidate found
+  for root in "${roots[@]}"; do
+    [[ -d "$root" ]] || continue
+    for candidate in \
+      "$root/sdk/default/openharmony/native" \
+      "$root/default/openharmony/native" \
+      "$root/openharmony/native" \
+      "$root/native"
+    do
+      if [[ -e "$candidate/llvm/bin/clang" || -e "$candidate/llvm/bin/clang.exe" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    done
+    found="$(find "$root" -maxdepth 6 -type f \( -name clang -o -name clang.exe \) -path '*/native/llvm/bin/*' 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$found" ]]; then
+      dirname "$(dirname "$(dirname "$found")")"
+      return 0
+    fi
+  done
+  return 1
+}
+
+OHOS_NATIVE_HOME="$(find_native_home)" || {
+  echo "OpenHarmony native SDK not found. Set OHOS_NATIVE_HOME, or install DevEco at D:\\App\\DevEco Studio" >&2
+  exit 1
+}
+echo "OHOS_NATIVE_HOME=$OHOS_NATIVE_HOME"
 
 arch="${OHOS_ARCH:-arm64}"
 case "$arch" in
@@ -27,23 +68,55 @@ esac
 
 toolchain="$OHOS_NATIVE_HOME/llvm"
 sysroot="$OHOS_NATIVE_HOME/sysroot"
-if [[ ! -x "$toolchain/bin/clang" ]]; then
-  echo "clang not found under $toolchain" >&2
+clang_bin=""
+cxx_bin=""
+ar_bin=""
+for candidate in "$toolchain/bin/clang" "$toolchain/bin/clang.exe"; do
+  if [[ -e "$candidate" ]]; then
+    clang_bin="$candidate"
+    break
+  fi
+done
+for candidate in "$toolchain/bin/clang++" "$toolchain/bin/clang++.exe"; do
+  if [[ -e "$candidate" ]]; then
+    cxx_bin="$candidate"
+    break
+  fi
+done
+for candidate in "$toolchain/bin/llvm-ar" "$toolchain/bin/llvm-ar.exe"; do
+  if [[ -e "$candidate" ]]; then
+    ar_bin="$candidate"
+    break
+  fi
+done
+if [[ -z "$clang_bin" || -z "$cxx_bin" || -z "$ar_bin" ]]; then
+  echo "clang, clang++ or llvm-ar not found under $toolchain" >&2
   exit 1
 fi
 
-export AR="${AR:-$toolchain/bin/llvm-ar}"
+export AR="${AR:-$ar_bin}"
 export CGO_AR="$AR"
 export GOARCH="$arch"
 export CGO_ENABLED=1
 export GOTOOLCHAIN="${GOTOOLCHAIN:-local}"
-# 外部链接器按 CC 原样调用。目标三元组和 sysroot 必须写在 CC 里，
-# 否则 Go 运行时会按宿主 linux/glibc 去链，产物无法被鸿蒙 musl dlopen。
-target_flags="--target=${target}-linux-ohos --sysroot=${sysroot} -D__MUSL__"
-export CC="$toolchain/bin/clang $target_flags"
-export CXX="$toolchain/bin/clang++ $target_flags"
-export CGO_CFLAGS="-Wno-error -ftls-model=global-dynamic $target_flags"
-export CGO_LDFLAGS="-ftls-model=global-dynamic $target_flags"
+# 外部链接器按 CC 原样调用，参数按空白切开。DevEco 路径含空格时，
+# 用无空格的包装脚本把 --target 和 --sysroot 固定进去。
+wrapper_dir="${TMPDIR:-/tmp}/mihomo-ohos-cc-$$"
+mkdir -p "$wrapper_dir"
+write_wrapper() {
+  local dest="$1" bin="$2"
+  cat > "$dest" <<EOF
+#!/bin/sh
+exec $(printf '%q' "$bin") --target=${target}-linux-ohos --sysroot=$(printf '%q' "$sysroot") -D__MUSL__ "\$@"
+EOF
+  chmod +x "$dest"
+}
+write_wrapper "$wrapper_dir/clang" "$clang_bin"
+write_wrapper "$wrapper_dir/clang++" "$cxx_bin"
+export CC="$wrapper_dir/clang"
+export CXX="$wrapper_dir/clang++"
+export CGO_CFLAGS="-Wno-error -ftls-model=global-dynamic -D__MUSL__"
+export CGO_LDFLAGS="-ftls-model=global-dynamic"
 if go tool dist list | grep -q '^openharmony/'; then
   export GOOS=openharmony
 else
