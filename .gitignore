@@ -29,3 +29,6 @@ test/config/cache*
 
 # Rust workspace
 /rust/target/
+
+# HarmonyOS / c-shared library outputs
+/library/dist/
